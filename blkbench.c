@@ -77,6 +77,15 @@ struct worker_stats {
 #define STAT_ADD(field, val)   STAT_STORE(field, STAT_LOAD(field) + (val))
 #define STAT_INC(field)	       STAT_ADD(field, 1)
 
+/* ── Load phases (--phases) ─────────────────────────────────────────── */
+
+struct phase {
+	uint64_t rate; /* IOPS per job; 0 = idle; UINT64_MAX = closed loop at iodepth */
+	int seconds;
+	int jobs; /* jobs active in this phase; the rest idle */
+	int stride; /* active jobs are 0, stride, 2*stride, ... */
+};
+
 /* ── Parsed arguments ──────────────────────────────────────────────── */
 
 struct bench_args {
@@ -99,6 +108,8 @@ struct bench_args {
 	int verify_max_sectors;
 	bool verify_inject_fault;
 	int eta_interval; /* seconds between progress lines; 0 = disabled */
+	struct phase *phases; /* --phases; NULL = single closed-loop run */
+	int n_phases;
 };
 
 /* ── Worker context ────────────────────────────────────────────────── */
@@ -109,6 +120,7 @@ struct worker_ctx {
 	struct blkio_mem_region region;
 	struct bench_args *args;
 	struct worker_stats stats;
+	struct worker_stats *phase_stats; /* one per phase, with --phases */
 	uint64_t prng_state;
 	uint64_t seq_offset;
 	int write_counter;
@@ -883,6 +895,124 @@ static void *worker_thread(void *arg)
 	return NULL;
 }
 
+/* ── Phased worker (--phases) ──────────────────────────────────────── */
+
+/*
+ * Runs the phases in order on one connection. A rate-limited phase paces
+ * submissions and sleeps in between, like an interrupt-driven guest; a "max"
+ * phase keeps iodepth requests outstanding and busy-polls.
+ */
+static void *phased_worker_thread(void *arg)
+{
+	struct worker_ctx *w = arg;
+	struct bench_args *a = w->args;
+	struct blkioq *q = w->queue;
+	unsigned char *base = (unsigned char *)w->region.addr;
+	int depth = a->iodepth;
+
+	struct req_slot *slots = calloc(depth, sizeof(struct req_slot));
+	struct req_slot **free_slots = calloc(depth, sizeof(struct req_slot *));
+	struct blkio_completion *comps = calloc(depth, sizeof(struct blkio_completion));
+	if (!slots || !free_slots || !comps) {
+		fprintf(stderr, "worker %d: alloc failed\n", w->job_index);
+		return NULL;
+	}
+	int n_free = depth;
+	for (int i = 0; i < depth; i++) {
+		slots[i].index = i;
+		free_slots[i] = &slots[i];
+	}
+
+	stats_reset(&w->stats);
+	struct timespec zero_timeout = {0, 0};
+	int phase = 0;
+	uint64_t phase_end = w->start_ns + (uint64_t)a->phases[0].seconds * NS_PER_SEC;
+	uint64_t next_submit = w->start_ns;
+
+	for (;;) {
+		uint64_t t = now_ns();
+		while (phase < a->n_phases && t >= phase_end) {
+			phase++;
+			if (phase < a->n_phases)
+				phase_end += (uint64_t)a->phases[phase].seconds * NS_PER_SEC;
+			next_submit = t;
+		}
+		if (phase == a->n_phases)
+			break;
+
+		struct phase *ph = &a->phases[phase];
+		bool active = w->job_index % ph->stride == 0 &&
+			      w->job_index / ph->stride < ph->jobs && ph->rate > 0;
+		bool closed_loop = ph->rate == UINT64_MAX;
+
+		if (active) {
+			while (n_free > 0 && (closed_loop || t >= next_submit)) {
+				struct req_slot *s = free_slots[--n_free];
+				s->is_write = next_is_write(w);
+				s->offset = next_offset(w);
+				s->submit_ns = t;
+				void *buf = base + (size_t)s->index * a->bs;
+				if (s->is_write)
+					blkioq_write(q, s->offset, buf, a->bs, s, 0);
+				else
+					blkioq_read(q, s->offset, buf, a->bs, s, 0);
+				if (!closed_loop) {
+					next_submit += NS_PER_SEC / ph->rate;
+					/* Do not burst to catch up after falling behind. */
+					if (next_submit + NS_PER_SEC / 10 < t)
+						next_submit = t;
+				}
+			}
+		}
+
+		int n;
+		if (closed_loop && active) {
+			n = blkioq_do_io(q, comps, 0, depth, &zero_timeout);
+		} else {
+			uint64_t wake = active && next_submit < phase_end ? next_submit : phase_end;
+			uint64_t wait_ns = wake > t ? wake - t : 0;
+			struct timespec ts = {wait_ns / NS_PER_SEC, wait_ns % NS_PER_SEC};
+			if (n_free < depth) {
+				n = blkioq_do_io(q, comps, 1, depth, &ts);
+				if (n == -ETIME)
+					n = 0;
+			} else {
+				nanosleep(&ts, NULL);
+				n = 0;
+			}
+		}
+		if (n < 0) {
+			fprintf(stderr, "worker %d: blkioq_do_io: %s\n", w->job_index, strerror(-n));
+			w->stats.errors++;
+			return NULL;
+		}
+
+		t = now_ns();
+		for (int i = 0; i < n; i++) {
+			struct req_slot *s = comps[i].user_data;
+			free_slots[n_free++] = s;
+			if (comps[i].ret != 0) {
+				w->stats.errors++;
+				continue;
+			}
+			stats_record(&w->stats, t - s->submit_ns, a->bs, s->is_write);
+			stats_record(&w->phase_stats[phase], t - s->submit_ns, a->bs, s->is_write);
+		}
+	}
+
+	while (n_free < depth) {
+		int n = blkioq_do_io(q, comps, 1, depth, NULL);
+		if (n < 0)
+			break;
+		n_free += n;
+	}
+
+	free(slots);
+	free(free_slots);
+	free(comps);
+	return NULL;
+}
+
 /* ── Forward declarations for reporter ─────────────────────────────── */
 
 static void format_iops(double iops, char *buf, size_t len);
@@ -1246,8 +1376,12 @@ static void print_human_output(struct bench_args *a, struct worker_stats *total,
 	       (unsigned long)total->errors, (unsigned long)total->flushes);
 }
 
+static void print_phases_json(struct bench_args *a, struct worker_ctx *workers,
+			      uint64_t start_unix_ns);
+
 static void print_json_output(struct bench_args *a, struct worker_stats *total, double wall_sec,
-			      struct cpu_usage *cpu_before, struct cpu_usage *cpu_after)
+			      struct cpu_usage *cpu_before, struct cpu_usage *cpu_after,
+			      struct worker_ctx *workers, uint64_t start_unix_ns)
 {
 	double iops = (double)total->ios_done / wall_sec;
 	double bw_bytes = (double)total->bytes_done / wall_sec;
@@ -1304,8 +1438,63 @@ static void print_json_output(struct bench_args *a, struct worker_stats *total, 
 		sys_pct = (double)(cpu_after->stime_ticks - cpu_before->stime_ticks) /
 			  (double)ticks_per_sec / wall_s * 100.0;
 	}
+	if (a->phases)
+		print_phases_json(a, workers, start_unix_ns);
 	printf("  \"cpu\": { \"usr\": %.2f, \"sys\": %.2f }\n", usr_pct, sys_pct);
 	printf("}\n");
+}
+
+/* Parse "RATE:SECONDS[:JOBS[:STRIDE]],..." where RATE is IOPS per job, "max" or 0. */
+static int parse_phases(const char *spec, struct bench_args *a)
+{
+	char *copy = strdup(spec);
+	int n = 1;
+	for (const char *c = spec; *c; c++)
+		n += (*c == ',');
+	a->phases = calloc(n, sizeof(struct phase));
+	a->n_phases = 0;
+	a->runtime = 0;
+	for (char *tok = strtok(copy, ","); tok; tok = strtok(NULL, ",")) {
+		struct phase *ph = &a->phases[a->n_phases++];
+		char rate[32];
+		ph->jobs = INT32_MAX;
+		ph->stride = 1;
+		if (sscanf(tok, "%31[^:]:%d:%d:%d", rate, &ph->seconds, &ph->jobs, &ph->stride) < 2 ||
+		    ph->seconds < 1 || ph->jobs < 1 || ph->stride < 1)
+			return -1;
+		ph->rate = strcmp(rate, "max") ? strtoull(rate, NULL, 10) : UINT64_MAX;
+		if (ph->rate != UINT64_MAX && ph->rate > NS_PER_SEC)
+			return -1;
+		a->runtime += ph->seconds;
+	}
+	free(copy);
+	return 0;
+}
+
+static void print_phases_json(struct bench_args *a, struct worker_ctx *workers,
+			      uint64_t start_unix_ns)
+{
+	printf("  \"start_unix_ns\": %lu,\n", (unsigned long)start_unix_ns);
+	printf("  \"phases\": [\n");
+	for (int p = 0; p < a->n_phases; p++) {
+		struct phase *ph = &a->phases[p];
+		struct worker_stats st;
+		stats_reset(&st);
+		for (int i = 0; i < a->numjobs; i++)
+			stats_merge(&st, &workers[i].phase_stats[p]);
+		uint64_t ios = st.ios_done;
+		printf("    { \"rate\": %ld, \"seconds\": %d, \"jobs\": %d, \"iops\": %.1f, "
+		       "\"lat_mean_ns\": %.0f, \"lat_p50_ns\": %lu, \"lat_p99_ns\": %lu, "
+		       "\"lat_p999_ns\": %lu, \"lat_max_ns\": %lu }%s\n",
+		       ph->rate == UINT64_MAX ? -1L : (long)ph->rate, ph->seconds,
+		       ph->jobs < a->numjobs ? ph->jobs : a->numjobs, (double)ios / ph->seconds,
+		       ios ? (double)st.lat_sum_ns / (double)ios : 0.0,
+		       (unsigned long)percentile_from_hist(st.hist, ios, 50),
+		       (unsigned long)percentile_from_hist(st.hist, ios, 99),
+		       (unsigned long)percentile_from_hist(st.hist, ios, 99.9),
+		       (unsigned long)st.lat_max_ns, p + 1 < a->n_phases ? "," : "");
+	}
+	printf("  ],\n");
 }
 
 /* ── Usage ─────────────────────────────────────────────────────────── */
@@ -1330,6 +1519,11 @@ static void usage(void)
 		"  --rwmixread PCT       Read percentage for mixed workloads (default: 50)\n"
 		"  --ramp_time SEC       Warmup seconds before measuring (default: 0)\n"
 		"  --sync N              Flush every N writes; 0=disabled (default: 0)\n"
+		"  --phases SPEC         Run load phases RATE:SECONDS[:JOBS[:STRIDE]],... on\n"
+		"                        one connection instead of --runtime. RATE is IOPS\n"
+		"                        per job, 0 for idle, or max for closed loop at\n"
+		"                        iodepth. Only JOBS jobs are active in the phase:\n"
+		"                        every STRIDE-th one, starting with job 0\n"
 		"\n"
 		"Verify options (for --rw verify-flush):\n"
 		"  --verify-sectors M:N  Sectors per write region (default: 1:16)\n"
@@ -1391,6 +1585,7 @@ int main(int argc, char **argv)
 	    {"verify-sectors", required_argument, 0, 'E'},
 	    {"direct", required_argument, 0, 'O'},
 	    {"eta-interval", required_argument, 0, 'e'},
+	    {"phases", required_argument, 0, 'P'},
 	    {"verify-inject-fault", no_argument, 0, 'I'},
 	    {"help", no_argument, 0, 'h'},
 	    {"version", no_argument, 0, 'V'},
@@ -1477,6 +1672,12 @@ int main(int argc, char **argv)
 		case 'e':
 			args.eta_interval = atoi(optarg);
 			break;
+		case 'P':
+			if (parse_phases(optarg, &args) < 0) {
+				fprintf(stderr, "error: --phases expects RATE:SECONDS[:JOBS[:STRIDE]],...\n");
+				return 1;
+			}
+			break;
 		case 'I':
 			args.verify_inject_fault = true;
 			break;
@@ -1504,8 +1705,9 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	/* Use iodepth as queue size — no need for a separate knob */
-	args.queue_size = args.iodepth;
+	/* Use iodepth as queue size — no need for a separate knob. A request
+	 * takes several descriptors, so very small queues cannot hold one. */
+	args.queue_size = args.iodepth < 16 ? 16 : args.iodepth;
 
 	/* Validate values */
 	if (args.bs < 512 || (args.bs & (args.bs - 1)) != 0) {
@@ -1707,6 +1909,11 @@ int main(int argc, char **argv)
 			workers[i].prng_state = 0x853c49e6748fea9bULL ^ (uint64_t)(i + 1);
 		workers[i].seq_offset = 0;
 		workers[i].write_counter = 0;
+		if (args.phases) {
+			workers[i].phase_stats = calloc(args.n_phases, sizeof(struct worker_stats));
+			for (int p = 0; p < args.n_phases; p++)
+				stats_reset(&workers[i].phase_stats[p]);
+		}
 
 		ret = blkio_alloc_mem_region(b, &workers[i].region, region_size);
 		if (ret < 0) {
@@ -1758,8 +1965,14 @@ int main(int argc, char **argv)
 
 	void *(*thread_fn)(void *) = is_verify_flush	  ? verify_flush_thread
 				     : is_verify_pipeline ? verify_pipeline_thread
+				     : args.phases	  ? phased_worker_thread
 							  : worker_thread;
+	struct timespec realtime;
+	clock_gettime(CLOCK_REALTIME, &realtime);
+	uint64_t bench_start_unix_ns = (uint64_t)realtime.tv_sec * NS_PER_SEC + realtime.tv_nsec;
 	uint64_t bench_start_ns = now_ns();
+	for (int i = 0; i < args.numjobs; i++)
+		workers[i].start_ns = bench_start_ns;
 	for (int i = 0; i < args.numjobs; i++) {
 		ret = pthread_create(&threads[i], NULL, thread_fn, &workers[i]);
 		if (ret) {
@@ -1830,7 +2043,8 @@ int main(int argc, char **argv)
 
 		/* ── Print results ── */
 		if (args.json_output)
-			print_json_output(&args, &total, wall_sec, &cpu_before, &cpu_after);
+			print_json_output(&args, &total, wall_sec, &cpu_before, &cpu_after, workers,
+					  bench_start_unix_ns);
 		else
 			print_human_output(&args, &total, wall_sec, &cpu_before, &cpu_after);
 	}
