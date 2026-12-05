@@ -93,6 +93,7 @@ struct phase {
 	uint64_t think_ns;
 	int burst; /* with think: after this many completions ... */
 	uint64_t pause_ns; /* ... wait this long instead of think_ns; 0 = never */
+	int singles; /* ... and also after each of this many further completions */
 	char spec[32]; /* the RATE token as given */
 };
 
@@ -1057,7 +1058,8 @@ static void *phased_worker_thread(void *arg)
 			chain += n;
 			next_submit = t + ph->think_ns;
 			if (ph->pause_ns && chain >= ph->burst) {
-				chain = 0;
+				if (chain >= ph->burst + ph->singles)
+					chain = 0;
 				next_submit = t + ph->pause_ns;
 			}
 		}
@@ -1519,9 +1521,10 @@ static void print_json_output(struct bench_args *a, struct worker_stats *total, 
 
 /*
  * Parse "RATE:SECONDS[:JOBS[:STRIDE]],...". RATE is IOPS per job (pN for
- * Poisson arrivals), "max", 0, or tTHINK[xBURST/PAUSE] for a closed loop with
- * THINK microseconds between a completion and the next submission, and
- * optionally a PAUSE microseconds long after every BURST completions.
+ * Poisson arrivals), "max", 0, or tTHINK[xBURST/PAUSE[+SINGLES]] for a closed
+ * loop with THINK microseconds between a completion and the next submission,
+ * optionally a PAUSE microseconds long after every BURST completions, and
+ * SINGLES lone requests, each followed by a PAUSE, between bursts.
  */
 static int parse_phases(const char *spec, struct bench_args *a)
 {
@@ -1543,8 +1546,9 @@ static int parse_phases(const char *spec, struct bench_args *a)
 		strcpy(ph->spec, rate);
 		if (rate[0] == 't') {
 			unsigned long think_us = 0, pause_us = 0;
-			int n = sscanf(rate + 1, "%lux%d/%lu", &think_us, &ph->burst, &pause_us);
-			if (n != 1 && (n != 3 || ph->burst < 1 || pause_us < 1))
+			int n = sscanf(rate + 1, "%lux%d/%lu+%d", &think_us, &ph->burst, &pause_us,
+				       &ph->singles);
+			if (n != 1 && (n < 3 || ph->burst < 1 || pause_us < 1 || ph->singles < 0))
 				return -1;
 			ph->think = true;
 			ph->think_ns = think_us * 1000;
@@ -1615,12 +1619,13 @@ static void usage(void)
 		"                        one connection instead of --runtime. RATE is IOPS\n"
 		"                        per job, 0 for idle, or max for closed loop at\n"
 		"                        iodepth. pRATE uses Poisson arrivals.\n"
-		"                        tTHINK[xBURST/PAUSE] is a closed loop that sleeps\n"
-		"                        for completions and resubmits THINK microseconds\n"
-		"                        after one, or PAUSE microseconds after every\n"
-		"                        BURST completions. Only JOBS jobs are active in\n"
-		"                        the phase: every STRIDE-th one, starting with\n"
-		"                        job 0\n"
+		"                        tTHINK[xBURST/PAUSE[+SINGLES]] is a closed loop\n"
+		"                        that sleeps for completions and resubmits THINK\n"
+		"                        microseconds after one, or PAUSE microseconds\n"
+		"                        after every BURST completions and after each of\n"
+		"                        SINGLES lone requests between bursts. Only JOBS\n"
+		"                        jobs are active in the phase: every STRIDE-th\n"
+		"                        one, starting with job 0\n"
 		"\n"
 		"Verify options (for --rw verify-flush):\n"
 		"  --verify-sectors M:N  Sectors per write region (default: 1:16)\n"
