@@ -18,12 +18,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <time.h>
 #include <unistd.h>
 
 /* ── Constants ─────────────────────────────────────────────────────── */
 
 #define VERSION	     "1.0.0"
+#define FINE_SUB 16 /* fine histogram: 16 linear buckets per power of two of ns */
+#define FINE_BUCKETS (61 * FINE_SUB)
 #define HIST_BUCKETS 32 /* log2 histogram: bucket i = [2^i, 2^(i+1)) ns; 0 = <1us */
 #define NS_PER_SEC   1000000000ULL
 #define NS_PER_US    1000ULL
@@ -69,6 +72,7 @@ struct worker_stats {
 	uint64_t lat_max_ns;
 	uint64_t lat_sum_ns;
 	uint64_t hist[HIST_BUCKETS];
+	uint64_t fine_hist[FINE_BUCKETS]; /* per-phase percentiles, see fine_bucket() */
 };
 
 /* Relaxed helpers for single-writer atomic counters */
@@ -84,6 +88,12 @@ struct phase {
 	int seconds;
 	int jobs; /* jobs active in this phase; the rest idle */
 	int stride; /* active jobs are 0, stride, 2*stride, ... */
+	bool poisson; /* exponential instead of fixed gaps between submissions */
+	bool think; /* closed loop: resubmit think_ns after a completion */
+	uint64_t think_ns;
+	int burst; /* with think: after this many completions ... */
+	uint64_t pause_ns; /* ... wait this long instead of think_ns; 0 = never */
+	char spec[32]; /* the RATE token as given */
 };
 
 /* ── Parsed arguments ──────────────────────────────────────────────── */
@@ -180,6 +190,35 @@ static uint64_t percentile_from_hist(const uint64_t *hist, uint64_t total, doubl
 	return hist_bucket_upper_ns(HIST_BUCKETS - 1);
 }
 
+/* Bucket of the fine histogram: about 6% wide, exact below FINE_SUB ns. */
+static int fine_bucket(uint64_t ns)
+{
+	if (ns < FINE_SUB)
+		return (int)ns;
+	int msb = 63 - __builtin_clzll(ns);
+	return (msb - 3) * FINE_SUB + (int)((ns >> (msb - 4)) & (FINE_SUB - 1));
+}
+
+static uint64_t fine_bucket_upper_ns(int b)
+{
+	if (b < FINE_SUB)
+		return (uint64_t)b;
+	int msb = b / FINE_SUB + 3;
+	return ((uint64_t)(FINE_SUB + b % FINE_SUB + 1) << (msb - 4)) - 1;
+}
+
+static uint64_t fine_percentile(const uint64_t *hist, uint64_t total, double pct)
+{
+	uint64_t target = (uint64_t)ceil((double)total * pct / 100.0);
+	uint64_t cumulative = 0;
+	for (int i = 0; i < FINE_BUCKETS; i++) {
+		cumulative += hist[i];
+		if (cumulative >= target)
+			return fine_bucket_upper_ns(i);
+	}
+	return fine_bucket_upper_ns(FINE_BUCKETS - 1);
+}
+
 static uint64_t xorshift64(uint64_t *state)
 {
 	uint64_t x = *state;
@@ -204,6 +243,7 @@ static void stats_reset(struct worker_stats *s)
 	s->lat_max_ns = 0;
 	s->lat_sum_ns = 0;
 	memset(s->hist, 0, sizeof(s->hist));
+	memset(s->fine_hist, 0, sizeof(s->fine_hist));
 }
 
 static void stats_record(struct worker_stats *s, uint64_t lat_ns, uint64_t bs, bool is_write)
@@ -223,6 +263,7 @@ static void stats_record(struct worker_stats *s, uint64_t lat_ns, uint64_t bs, b
 	if (lat_ns > s->lat_max_ns)
 		s->lat_max_ns = lat_ns;
 	s->hist[hist_bucket(lat_ns)]++;
+	s->fine_hist[fine_bucket(lat_ns)]++;
 }
 
 static void stats_merge(struct worker_stats *dst, const struct worker_stats *src)
@@ -244,6 +285,8 @@ static void stats_merge(struct worker_stats *dst, const struct worker_stats *src
 		dst->lat_max_ns = src->lat_max_ns;
 	for (int i = 0; i < HIST_BUCKETS; i++)
 		dst->hist[i] += src->hist[i];
+	for (int i = 0; i < FINE_BUCKETS; i++)
+		dst->fine_hist[i] += src->fine_hist[i];
 }
 
 /* ── CRC32 (IEEE polynomial, lookup table) ─────────────────────────── */
@@ -900,8 +943,23 @@ static void *worker_thread(void *arg)
 /*
  * Runs the phases in order on one connection. A rate-limited phase paces
  * submissions and sleeps in between, like an interrupt-driven guest; a "max"
- * phase keeps iodepth requests outstanding and busy-polls.
+ * phase keeps iodepth requests outstanding and busy-polls. A think-time phase
+ * is a closed loop that sleeps for completions and waits before resubmitting,
+ * like an application issuing dependent synchronous I/O.
  */
+
+/* Waits shorter than this are spun, because a sleep overshoots by more. */
+#define SPIN_WAIT_NS 100000
+
+static uint64_t submit_gap_ns(struct worker_ctx *w, struct phase *ph)
+{
+	double mean = (double)NS_PER_SEC / (double)ph->rate;
+	if (!ph->poisson)
+		return (uint64_t)mean;
+	double u = (double)((xorshift64(&w->prng_state) >> 11) + 1) / 9007199254740993.0;
+	return (uint64_t)(-log(u) * mean);
+}
+
 static void *phased_worker_thread(void *arg)
 {
 	struct worker_ctx *w = arg;
@@ -924,7 +982,9 @@ static void *phased_worker_thread(void *arg)
 	}
 
 	stats_reset(&w->stats);
+	prctl(PR_SET_TIMERSLACK, 1UL);
 	struct timespec zero_timeout = {0, 0};
+	int chain = 0; /* completions since the last pause of a think phase */
 	int phase = 0;
 	uint64_t phase_end = w->start_ns + (uint64_t)a->phases[0].seconds * NS_PER_SEC;
 	uint64_t next_submit = w->start_ns;
@@ -956,8 +1016,8 @@ static void *phased_worker_thread(void *arg)
 					blkioq_write(q, s->offset, buf, a->bs, s, 0);
 				else
 					blkioq_read(q, s->offset, buf, a->bs, s, 0);
-				if (!closed_loop) {
-					next_submit += NS_PER_SEC / ph->rate;
+				if (!closed_loop && !ph->think) {
+					next_submit += submit_gap_ns(w, ph);
 					/* Do not burst to catch up after falling behind. */
 					if (next_submit + NS_PER_SEC / 10 < t)
 						next_submit = t;
@@ -969,7 +1029,8 @@ static void *phased_worker_thread(void *arg)
 		if (closed_loop && active) {
 			n = blkioq_do_io(q, comps, 0, depth, &zero_timeout);
 		} else {
-			uint64_t wake = active && next_submit < phase_end ? next_submit : phase_end;
+			uint64_t wake = active && n_free > 0 && next_submit < phase_end ? next_submit
+											 : phase_end;
 			uint64_t wait_ns = wake > t ? wake - t : 0;
 			struct timespec ts = {wait_ns / NS_PER_SEC, wait_ns % NS_PER_SEC};
 			if (n_free < depth) {
@@ -977,7 +1038,11 @@ static void *phased_worker_thread(void *arg)
 				if (n == -ETIME)
 					n = 0;
 			} else {
-				nanosleep(&ts, NULL);
+				if (wait_ns > SPIN_WAIT_NS) {
+					wait_ns -= SPIN_WAIT_NS / 2;
+					ts = (struct timespec){wait_ns / NS_PER_SEC, wait_ns % NS_PER_SEC};
+					nanosleep(&ts, NULL);
+				}
 				n = 0;
 			}
 		}
@@ -988,6 +1053,14 @@ static void *phased_worker_thread(void *arg)
 		}
 
 		t = now_ns();
+		if (ph->think && n > 0) {
+			chain += n;
+			next_submit = t + ph->think_ns;
+			if (ph->pause_ns && chain >= ph->burst) {
+				chain = 0;
+				next_submit = t + ph->pause_ns;
+			}
+		}
 		for (int i = 0; i < n; i++) {
 			struct req_slot *s = comps[i].user_data;
 			free_slots[n_free++] = s;
@@ -1444,7 +1517,12 @@ static void print_json_output(struct bench_args *a, struct worker_stats *total, 
 	printf("}\n");
 }
 
-/* Parse "RATE:SECONDS[:JOBS[:STRIDE]],..." where RATE is IOPS per job, "max" or 0. */
+/*
+ * Parse "RATE:SECONDS[:JOBS[:STRIDE]],...". RATE is IOPS per job (pN for
+ * Poisson arrivals), "max", 0, or tTHINK[xBURST/PAUSE] for a closed loop with
+ * THINK microseconds between a completion and the next submission, and
+ * optionally a PAUSE microseconds long after every BURST completions.
+ */
 static int parse_phases(const char *spec, struct bench_args *a)
 {
 	char *copy = strdup(spec);
@@ -1462,9 +1540,23 @@ static int parse_phases(const char *spec, struct bench_args *a)
 		if (sscanf(tok, "%31[^:]:%d:%d:%d", rate, &ph->seconds, &ph->jobs, &ph->stride) < 2 ||
 		    ph->seconds < 1 || ph->jobs < 1 || ph->stride < 1)
 			return -1;
-		ph->rate = strcmp(rate, "max") ? strtoull(rate, NULL, 10) : UINT64_MAX;
-		if (ph->rate != UINT64_MAX && ph->rate > NS_PER_SEC)
-			return -1;
+		strcpy(ph->spec, rate);
+		if (rate[0] == 't') {
+			unsigned long think_us = 0, pause_us = 0;
+			int n = sscanf(rate + 1, "%lux%d/%lu", &think_us, &ph->burst, &pause_us);
+			if (n != 1 && (n != 3 || ph->burst < 1 || pause_us < 1))
+				return -1;
+			ph->think = true;
+			ph->think_ns = think_us * 1000;
+			ph->pause_ns = pause_us * 1000;
+			ph->rate = 1;
+		} else {
+			ph->poisson = rate[0] == 'p';
+			const char *num = rate + ph->poisson;
+			ph->rate = strcmp(num, "max") ? strtoull(num, NULL, 10) : UINT64_MAX;
+			if (ph->rate != UINT64_MAX && ph->rate > NS_PER_SEC)
+				return -1;
+		}
 		a->runtime += ph->seconds;
 	}
 	free(copy);
@@ -1483,15 +1575,15 @@ static void print_phases_json(struct bench_args *a, struct worker_ctx *workers,
 		for (int i = 0; i < a->numjobs; i++)
 			stats_merge(&st, &workers[i].phase_stats[p]);
 		uint64_t ios = st.ios_done;
-		printf("    { \"rate\": %ld, \"seconds\": %d, \"jobs\": %d, \"iops\": %.1f, "
+		printf("    { \"spec\": \"%s\", \"rate\": %ld, \"seconds\": %d, \"jobs\": %d, \"iops\": %.1f, "
 		       "\"lat_mean_ns\": %.0f, \"lat_p50_ns\": %lu, \"lat_p99_ns\": %lu, "
 		       "\"lat_p999_ns\": %lu, \"lat_max_ns\": %lu }%s\n",
-		       ph->rate == UINT64_MAX ? -1L : (long)ph->rate, ph->seconds,
+		       ph->spec, ph->rate == UINT64_MAX ? -1L : (long)ph->rate, ph->seconds,
 		       ph->jobs < a->numjobs ? ph->jobs : a->numjobs, (double)ios / ph->seconds,
 		       ios ? (double)st.lat_sum_ns / (double)ios : 0.0,
-		       (unsigned long)percentile_from_hist(st.hist, ios, 50),
-		       (unsigned long)percentile_from_hist(st.hist, ios, 99),
-		       (unsigned long)percentile_from_hist(st.hist, ios, 99.9),
+		       (unsigned long)fine_percentile(st.fine_hist, ios, 50),
+		       (unsigned long)fine_percentile(st.fine_hist, ios, 99),
+		       (unsigned long)fine_percentile(st.fine_hist, ios, 99.9),
 		       (unsigned long)st.lat_max_ns, p + 1 < a->n_phases ? "," : "");
 	}
 	printf("  ],\n");
@@ -1522,8 +1614,13 @@ static void usage(void)
 		"  --phases SPEC         Run load phases RATE:SECONDS[:JOBS[:STRIDE]],... on\n"
 		"                        one connection instead of --runtime. RATE is IOPS\n"
 		"                        per job, 0 for idle, or max for closed loop at\n"
-		"                        iodepth. Only JOBS jobs are active in the phase:\n"
-		"                        every STRIDE-th one, starting with job 0\n"
+		"                        iodepth. pRATE uses Poisson arrivals.\n"
+		"                        tTHINK[xBURST/PAUSE] is a closed loop that sleeps\n"
+		"                        for completions and resubmits THINK microseconds\n"
+		"                        after one, or PAUSE microseconds after every\n"
+		"                        BURST completions. Only JOBS jobs are active in\n"
+		"                        the phase: every STRIDE-th one, starting with\n"
+		"                        job 0\n"
 		"\n"
 		"Verify options (for --rw verify-flush):\n"
 		"  --verify-sectors M:N  Sectors per write region (default: 1:16)\n"
