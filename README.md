@@ -77,6 +77,7 @@ truncate -s 1G /tmp/test-disk.raw
 | `--rwmixread PCT` | `50` | Read percentage for mixed workloads |
 | `--ramp_time SEC` | `0` | Warmup seconds; stats reset after ramp |
 | `--sync N` | `0` | Flush every N writes; 0 = disabled |
+| `--phases SPEC` | off | Run a sequence of load phases on one connection instead of `--runtime`; see [Load Phases](#load-phases) |
 
 ### Verify Options
 
@@ -126,6 +127,52 @@ Fault injection (for testing the verifier itself):
 ```bash
 ./blkbench --driver io_uring --path /tmp/test-disk.raw --rw verify-flush --verify-inject-fault
 ```
+
+## Load Phases
+
+By default every job keeps `--iodepth` requests outstanding and busy-polls for completions. `--phases` instead runs a comma-separated list of phases, one after the other on the same connection, so a backend can be observed as the load changes:
+
+```
+--phases LOAD:SECONDS[:JOBS[:STRIDE]],...
+```
+
+`LOAD` is one of:
+
+| Load | Meaning |
+|------|---------|
+| `RATE` | `RATE` requests per second per job, evenly spaced |
+| `pRATE` | `RATE` requests per second per job on average, with Poisson arrivals |
+| `0` | Idle |
+| `max` | Closed loop at `--iodepth`, busy-polling (the default workload) |
+| `tTHINK` | Closed loop that submits the next request `THINK` microseconds after a completion |
+| `tTHINKxBURST/PAUSE` | Same, but waits `PAUSE` microseconds instead after every `BURST` completions |
+| `tTHINKxBURST/PAUSE+SINGLES` | Same, with `SINGLES` lone requests between two bursts, each followed by a `PAUSE` |
+
+`SECONDS` is the length of the phase. Only `JOBS` jobs are active in a phase (default: all): every `STRIDE`-th one (default 1), starting with job 0. The other jobs stay connected and idle.
+
+Except in `max` phases, a job sleeps while it waits for completions or for the next submission, like an interrupt-driven guest, so the backend sees its notifications. A rate-limited job that falls more than 100 ms behind its schedule skips the missed submissions instead of catching up.
+
+`--phases` applies to the read and write modes; the verify modes ignore it. `--ramp_time` and `--sync` are not supported together with it.
+
+```bash
+# 200 IOPS per job, then full load, then idle, then Poisson arrivals on 2 of 4 jobs
+./blkbench --path /tmp/vhost.sock --rw randread --numjobs 4 \
+  --phases 200:10,max:10,0:5,p1000:10:2 --output-format json
+
+# Reads 100 us apart, then bursts of 16 reads 20 us apart with 20 ms between bursts
+./blkbench --path /tmp/vhost.sock --rw randread \
+  --phases t100:10,t20x16/20000:10 --output-format json
+```
+
+The normal output covers the whole run. JSON output adds `start_unix_ns`, the wall-clock time the first phase started, and one entry per phase:
+
+```json
+"phases": [
+  { "spec": "200", "rate": 200, "seconds": 10, "jobs": 4, "iops": 800.0, "lat_mean_ns": 17742, "lat_p50_ns": 18431, "lat_p99_ns": 22527, "lat_p999_ns": 45055, "lat_max_ns": 73883 }
+]
+```
+
+`rate` is -1 for `max` and 1 for think-time phases; `iops` is the total over all jobs. The per-phase percentiles come from a finer histogram than the run-wide ones: 16 buckets per power of two, about 6% wide, where the run-wide histogram has one.
 
 ## Example Output
 
@@ -212,8 +259,8 @@ Per-Thread IO Breakdown:
 
 - **Threading**: One thread per job, each with its own libblkio queue — no shared mutable state during the benchmark.
 - **Memory**: One `blkio_mem_region` per worker, pre-allocated to hold `iodepth` buffers of `bs` bytes. Each in-flight I/O uses a dedicated buffer slot.
-- **I/O Loop**: Busy-poll with `blkioq_do_io(q, comps, 0, iodepth, &zero_timeout)`. No sleeping, no eventfd.
-- **Latency**: Per-request timestamps via `user_data` pointer. Log2 histogram for percentile computation.
+- **I/O Loop**: Busy-poll with `blkioq_do_io(q, comps, 0, iodepth, &zero_timeout)`. No sleeping, no eventfd. With `--phases`, only `max` phases busy-poll; the others block in `blkioq_do_io` or sleep until the next submission.
+- **Latency**: Per-request timestamps via `user_data` pointer. Log2 histogram for percentile computation, plus one with 16 linear sub-buckets per power of two for the per-phase percentiles.
 - **Workload**: xorshift64 PRNG for random offsets (per-thread, no contention).
 - **Verify**: CRC32 checksums (IEEE polynomial) with thread-safe bump allocator for write-verify workflows.
 
