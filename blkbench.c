@@ -25,7 +25,7 @@
 /* ── Constants ─────────────────────────────────────────────────────── */
 
 #define VERSION	     "1.0.0"
-#define FINE_SUB 16 /* fine histogram: 16 linear buckets per power of two of ns */
+#define FINE_SUB     16 /* fine histogram: 16 linear buckets per power of two of ns */
 #define FINE_BUCKETS (61 * FINE_SUB)
 #define HIST_BUCKETS 32 /* log2 histogram: bucket i = [2^i, 2^(i+1)) ns; 0 = <1us */
 #define NS_PER_SEC   1000000000ULL
@@ -86,15 +86,15 @@ struct worker_stats {
 struct phase {
 	uint64_t rate; /* IOPS per job; 0 = idle; UINT64_MAX = closed loop at iodepth */
 	int seconds;
-	int jobs; /* jobs active in this phase; the rest idle */
-	int stride; /* active jobs are 0, stride, 2*stride, ... */
+	int jobs;     /* jobs active in this phase; the rest idle */
+	int stride;   /* active jobs are 0, stride, 2*stride, ... */
 	bool poisson; /* exponential instead of fixed gaps between submissions */
-	bool think; /* closed loop: resubmit think_ns after a completion */
+	bool think;   /* closed loop: resubmit think_ns after a completion */
 	uint64_t think_ns;
-	int burst; /* with think: after this many completions ... */
+	int burst;	   /* with think: after this many completions ... */
 	uint64_t pause_ns; /* ... wait this long instead of think_ns; 0 = never */
-	int singles; /* ... and also after each of this many further completions */
-	char spec[32]; /* the RATE token as given */
+	int singles;	   /* ... and also after each of this many further completions */
+	char spec[32];	   /* the RATE token as given */
 };
 
 /* ── Parsed arguments ──────────────────────────────────────────────── */
@@ -118,7 +118,7 @@ struct bench_args {
 	int verify_min_sectors;
 	int verify_max_sectors;
 	bool verify_inject_fault;
-	int eta_interval; /* seconds between progress lines; 0 = disabled */
+	int eta_interval;     /* seconds between progress lines; 0 = disabled */
 	struct phase *phases; /* --phases; NULL = single closed-loop run */
 	int n_phases;
 };
@@ -1030,8 +1030,9 @@ static void *phased_worker_thread(void *arg)
 		if (closed_loop && active) {
 			n = blkioq_do_io(q, comps, 0, depth, &zero_timeout);
 		} else {
-			uint64_t wake = active && n_free > 0 && next_submit < phase_end ? next_submit
-											 : phase_end;
+			uint64_t wake = active && n_free > 0 && next_submit < phase_end
+					    ? next_submit
+					    : phase_end;
 			uint64_t wait_ns = wake > t ? wake - t : 0;
 			struct timespec ts = {wait_ns / NS_PER_SEC, wait_ns % NS_PER_SEC};
 			if (n_free < depth) {
@@ -1041,14 +1042,16 @@ static void *phased_worker_thread(void *arg)
 			} else {
 				if (wait_ns > SPIN_WAIT_NS) {
 					wait_ns -= SPIN_WAIT_NS / 2;
-					ts = (struct timespec){wait_ns / NS_PER_SEC, wait_ns % NS_PER_SEC};
+					ts = (struct timespec){wait_ns / NS_PER_SEC,
+							       wait_ns % NS_PER_SEC};
 					nanosleep(&ts, NULL);
 				}
 				n = 0;
 			}
 		}
 		if (n < 0) {
-			fprintf(stderr, "worker %d: blkioq_do_io: %s\n", w->job_index, strerror(-n));
+			fprintf(stderr, "worker %d: blkioq_do_io: %s\n", w->job_index,
+				strerror(-n));
 			w->stats.errors++;
 			return NULL;
 		}
@@ -1540,7 +1543,8 @@ static int parse_phases(const char *spec, struct bench_args *a)
 		char rate[32];
 		ph->jobs = INT32_MAX;
 		ph->stride = 1;
-		if (sscanf(tok, "%31[^:]:%d:%d:%d", rate, &ph->seconds, &ph->jobs, &ph->stride) < 2 ||
+		if (sscanf(tok, "%31[^:]:%d:%d:%d", rate, &ph->seconds, &ph->jobs, &ph->stride) <
+			2 ||
 		    ph->seconds < 1 || ph->jobs < 1 || ph->stride < 1)
 			return -1;
 		strcpy(ph->spec, rate);
@@ -1579,7 +1583,8 @@ static void print_phases_json(struct bench_args *a, struct worker_ctx *workers,
 		for (int i = 0; i < a->numjobs; i++)
 			stats_merge(&st, &workers[i].phase_stats[p]);
 		uint64_t ios = st.ios_done;
-		printf("    { \"spec\": \"%s\", \"rate\": %ld, \"seconds\": %d, \"jobs\": %d, \"iops\": %.1f, "
+		printf("    { \"spec\": \"%s\", \"rate\": %ld, \"seconds\": %d, \"jobs\": %d, "
+		       "\"iops\": %.1f, "
 		       "\"lat_mean_ns\": %.0f, \"lat_p50_ns\": %lu, \"lat_p99_ns\": %lu, "
 		       "\"lat_p999_ns\": %lu, \"lat_max_ns\": %lu }%s\n",
 		       ph->spec, ph->rate == UINT64_MAX ? -1L : (long)ph->rate, ph->seconds,
@@ -1776,7 +1781,9 @@ int main(int argc, char **argv)
 			break;
 		case 'P':
 			if (parse_phases(optarg, &args) < 0) {
-				fprintf(stderr, "error: --phases expects RATE:SECONDS[:JOBS[:STRIDE]],...\n");
+				fprintf(
+				    stderr,
+				    "error: --phases expects RATE:SECONDS[:JOBS[:STRIDE]],...\n");
 				return 1;
 			}
 			break;
